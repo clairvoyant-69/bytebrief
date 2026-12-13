@@ -226,18 +226,6 @@ Behaviour:
 | `THUMBNAIL_OVERRIDES` | *(unset)* | Inline JSON pins, merged over the file |
 | `THUMBNAIL_PROXY_TEMPLATE` | *(unset)* | Optional image proxy/resizer template containing `{url}` (e.g. `https://wsrv.nl/?url={url}&w=480&h=270&fit=cover&output=webp`) |
 
-### Pinning one story's image
-
-Create `thumbnail-overrides.json` in the project root, keyed by story id (the `id` in `/api/news`) or by the article URL:
-
-```json
-{
-  "24782391": "https://example.com/my-preferred-image.jpg",
-  "https://example.com/some-article": "https://cdn.example.com/better-hero.webp"
-}
-```
-
-Only that story changes; everything else keeps resolving automatically. The file is re-read when it changes (no restart), outranks all four tiers (`tier: 0`, `source: "override"`), and accepts only public http(s) image URLs — anything else is ignored. Remove a key to return to automatic resolution.
 
 ## AI summaries & key takeaways
 
@@ -275,22 +263,6 @@ Response shape (unchanged for the frontend, plus tier transparency):
 
 Without any API key every story degrades to tier 3/4 with the matching label, so the reader panel always fills. Copy `.env.example` to `.env` and set `AI_API_KEY` (plus `AI_MODEL`/`AI_BASE_URL` if you are not using OpenAI) to switch the panel to AI briefs; the reader caption always names the tier that actually produced the text.
 
-## Security notes
-
-- **SSRF protection:** `/api/scrape-summary` and custom RSS feeds accept only `http`/`https` URLs. Localhost, private ranges (10/8, 172.16/12, 192.168/16, 127/8), link-local/multicast/reserved networks, IPv4-mapped IPv6 trickery, and cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`, …) are blocked. Hostnames are resolved with `getaddrinfo` and **every** resolved IP is validated, closing the classic DNS-rebinding path. URLs with embedded credentials are rejected.
-- **Redirect safety:** redirects are followed manually (max hops enforced) and every hop's destination is revalidated.
-- **Bounded resources:** connect/read timeouts on every request; hard byte caps on responses (2 MB general, 512 KB extraction); bounded thread pools; no infinite retries; cached extraction results are TTL-bounded.
-- **No secrets** are required or committed. Client errors are generic; detailed diagnostics stay in server logs, and log lines never include full sensitive URLs.
-- **CORS:** disabled by default — the frontend is same-origin.
-
-## Known limitations
-
-- **Single-worker deployment required:** the cache is an in-memory, process-local snapshot (it resets on restart). Running multiple uvicorn processes would give each process its own independent cache — deploy with `workers=1` behind either one replica, or accept per-process staleness at your layer.
-- Trending velocity is a transparent heuristic; it is not a prediction.
-- RSS and HTML tiers genuinely lack score/comment data — the UI shows an explicit unavailable indicator instead of a zero.
-- HTML scraping respects robots.txt/site terms and access controls: the aggregator never bypasses CAPTCHAs, paywalls, or bot protection and backs off on `403/429`.
-- Tailwind/Inter/Lucide/GSAP/anime.js/three.js load from CDNs; an offline frontend would need those assets vendored.
-- The phone header is tuned for 320–767 px widths; the wide layout assumes ≥1024 px. Between those two the rail is hidden, topic switching uses the compact `#catDD` dropdown, and the content stays in one column.
 
 ## Deployment
 
@@ -305,10 +277,3 @@ uvicorn app:app --host 0.0.0.0 --port 8000 --workers 1
 - Set `HOST=0.0.0.0`, `PORT`, `LOG_LEVEL` per environment.
 - Terminate TLS at your platform's edge; no proxy headers handling is required for basic operation.
 - A `Procfile`-style start is simply: `web: uvicorn app:app --host 0.0.0.0 --port $PORT --workers 1`.
-
-## Troubleshooting
-
-- **Homepage shows “No stories cached yet”** — the worker collects on startup (first refresh happens immediately, then every `REFRESH_INTERVAL_SECONDS`); check `/api/metrics` for `last_error`.
-- **All tiers failing** — verify outbound network access to `hacker-news.firebaseio.com`; check `LOG_LEVEL=debug` for per-tier notes.
-- **Extraction unavailable for a story** — many sites block bots; the UI shows a clear label rather than text invented by us.
-- **Tests fail to import `bytebrief`** — run pytest from the project root (the provided `conftest.py` handles the path).
