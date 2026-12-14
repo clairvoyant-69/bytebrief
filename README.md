@@ -74,7 +74,7 @@ The optional `thumbnail-overrides.json` pin file (see [Thumbnails](#thumbnails))
 
 Everything lives in `static/index.html` — one zero-build file with the CSS, Tailwind class usage and vanilla JS. `POLL_SECONDS = 90` at the top of the script is the only cadence knob; the HUD counts down to the next poll and a manual refresh never breaks the timer.
 
-**Layout (desktop, ≥1024 px):**
+**Desktop (≥1024 px):**
 
 - **Masthead band** — the wordmark over an animated velocity-field canvas, then a telemetry strip (stories / points / comments / saved).
 - **Tool row** — ingestion-tier dropdown (`auto` / `json` / `rss` / `html`), auto-refresh toggle, Copy Briefing, the solid refresh key and the labelled light/dark switch.
