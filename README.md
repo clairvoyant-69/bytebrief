@@ -4,6 +4,8 @@ ByteBrief is a lightweight, production-ready news aggregator for Hacker News, bu
 
 It has **no database, no Redis, no Spark and no Node.js build step** — the only runtime requirements are Python 3.11+ and a handful of pinned libraries. AI summaries are optional: any OpenAI-compatible endpoint can be configured, and without a key the pipeline degrades to local extractive excerpts.
 
+## Try it here : https://bytebrief-6vft.onrender.com/
+
 ## What it does
 
 - Collects the top 30 Hacker News stories in a **background worker** (independent of browser requests).
