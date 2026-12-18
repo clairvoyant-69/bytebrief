@@ -7,8 +7,7 @@ from fastapi.testclient import TestClient
 
 import app as app_module
 from bytebrief.lifecycle import LifecycleStore
-
-from tests.test_api import FakeSettings, RAW
+from tests.test_api import RAW, FakeSettings
 
 
 def make_story(sid, v, now):
@@ -88,10 +87,10 @@ def _tc_with_seeded_store():
         def stop(self, timeout=0.0):
             pass
 
-    app_module._state.clear()
-    app_module._state["worker"] = _Worker()
-    app_module._state["extractor"] = mock.Mock()
-    return app_module._build_app(settings, start_worker=False)
+    test_app = app_module.create_app(settings, start_worker=False)
+    test_app.state.worker = _Worker()
+    test_app.state.extractor = mock.Mock()
+    return test_app
 
 
 def test_lifecycle_endpoint_shape():

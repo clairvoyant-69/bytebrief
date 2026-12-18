@@ -1,32 +1,10 @@
-"""Tiered, failsafe article thumbnail resolution.
+"""Article thumbnails, resolved in the background so the feed never waits.
 
-The upstream news API carries no image URLs, so thumbnails are resolved here in
-strict tier order, returning as soon as one valid, reachable image is found:
-
-  Tier 1  <head> meta: ``og:image``, ``og:image:secure_url``, ``twitter:image``.
-          The request is streamed and aborted as soon as ``</head>`` arrives, so
-          article bodies and scripts are never downloaded.
-  Tier 2  Structured data (JSON-LD ``Article``/``NewsArticle`` ``image``) and,
-          failing that, the first large in-article ``<img>``.
-  Tier 3  The publisher's own RSS/Atom feed declared by the article page
-          (``media:content``, ``media:thumbnail``, image enclosures), or an
-          optional link-preview API configured through the environment.
-  Tier 4  A deterministic branded fallback descriptor (publisher favicon,
-          domain/category-derived hue, publisher name, category). The frontend
-          draws its own editorial art from this, so a card never shows a
-          broken-image icon.
-
-Design notes
-------------
-* Non-blocking: :meth:`ThumbnailResolver.batch` never scrapes. It returns what is
-  cached and queues the rest on a small thread pool; the client polls again.
-* Two-way cache: resolved URLs for 7 days, failures for 6 hours, keyed by a
-  normalized hash of the article URL, bounded in size.
-* SSRF: every article URL goes through :func:`validate_url_for_ssrf`, and every
-  image URL is rejected if it is not public http(s). All fetching goes through
-  :class:`SafeFetcher` (bounded timeouts, byte caps, revalidated redirects).
-* No new dependencies: ``requests``/``feedparser``/``beautifulsoup4`` are
-  already part of the project.
+Tiers: og:/twitter: meta from the page head, then JSON-LD / in-article
+images, then the publisher's feed or a configured link-preview API, and
+finally a branded fallback the frontend draws itself. Results are cached
+(hits for a week, misses for hours) and every fetch goes through
+SafeFetcher, so the SSRF rules apply here too.
 """
 from __future__ import annotations
 
@@ -36,6 +14,7 @@ import logging
 import os
 import threading
 import time
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable
 from urllib.parse import quote, urljoin, urlparse
@@ -91,6 +70,11 @@ def _overrides_path(settings: Any) -> str | None:
 
 
 def _parse_overrides(raw: Any) -> dict[str, str]:
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
     mapping: dict[str, str] = {}
     if not isinstance(raw, dict):
         return mapping
@@ -195,7 +179,12 @@ def _srcset_best(srcset: str) -> str | None:
 
 
 def _img_from_tag(img, base: str) -> str | None:
-    src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or img.get("data-original")
+    src = (
+        img.get("src")
+        or img.get("data-src")
+        or img.get("data-lazy-src")
+        or img.get("data-original")
+    )
     if not src and img.get("srcset"):
         src = _srcset_best(img.get("srcset"))
     if not src:
@@ -256,11 +245,14 @@ def _entry_image(entry: dict, base: str) -> str | None:
     return None
 
 
-def _from_head(html: str, base: str) -> str | None:
-    soup = BeautifulSoup(html, "lxml")
+def _from_head(soup: BeautifulSoup, base: str) -> str | None:
     found: dict[str, str] = {}
     for meta in soup.find_all("meta"):
-        key = str(meta.get("property") or meta.get("name") or meta.get("itemprop") or "").strip().lower()
+        key = (
+            str(meta.get("property") or meta.get("name") or meta.get("itemprop") or "")
+            .strip()
+            .lower()
+        )
         if not key or key in found:
             continue
         candidate = _abs_image(meta.get("content"), base)
@@ -278,8 +270,7 @@ def _from_head(html: str, base: str) -> str | None:
     return None
 
 
-def _from_structured(html: str, base: str) -> tuple[str | None, str | None]:
-    soup = BeautifulSoup(html, "lxml")
+def _from_structured(soup: BeautifulSoup, base: str) -> tuple[str | None, str | None]:
     for script in soup.find_all("script"):
         if "ld+json" not in str(script.get("type") or "").lower():
             continue
@@ -314,7 +305,7 @@ class ThumbnailResolver:
         self._fetcher = fetcher
         self._settings = settings
         self._lock = threading.Lock()
-        self._cache: dict[str, dict[str, Any]] = {}
+        self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._inflight: set[str] = set()
         self._preview_times: list[float] = []
         self._closed = False
@@ -342,7 +333,7 @@ class ThumbnailResolver:
             if not story_id or not cache_key:
                 continue
             category = str(story.get("category") or "")[:64]
-            override, pin = self._override_for(story_id, url)
+            override, pin = self._override_for(story_id, url, cache_key)
             if override:
                 value = self._value(override, 0, "override", url, category)
                 self._store(cache_key, value, positive=True, pin=pin)
@@ -356,7 +347,7 @@ class ThumbnailResolver:
                 thumbnails[story_id] = cached
                 continue
             pending.append(story_id)
-            self._enqueue(url, category)
+            self._enqueue(cache_key, url, category)
         return {
             "status": "ok",
             "thumbnails": thumbnails,
@@ -369,7 +360,7 @@ class ThumbnailResolver:
         key = _normalize_key(url)
         if not key:
             return self._fallback_payload(url, category)
-        override, pin = self._override_for("", url)
+        override, pin = self._override_for("", url, key)
         if override:
             value = self._value(override, 0, "override", url, category)
             self._store(key, value, positive=True, pin=pin)
@@ -388,8 +379,7 @@ class ThumbnailResolver:
         self._closed = True
         self._pool.shutdown(wait=False)
 
-    def _enqueue(self, url: str, category: str) -> None:
-        key = _normalize_key(url)
+    def _enqueue(self, key: str, url: str, category: str) -> None:
         with self._lock:
             if self._closed or key in self._inflight or key in self._cache:
                 return
@@ -417,20 +407,22 @@ class ThumbnailResolver:
             return self._fallback_payload(url, category)
 
         head = self._fetch(safe_url, head_only=True)
-        if head is not None:
-            image = _from_head(head.text, head.url)
+        head_soup = BeautifulSoup(head.text, "lxml") if head is not None else None
+        if head_soup is not None:
+            image = _from_head(head_soup, head.url)
             if image:
                 return self._value(image, 1, "og", url, category)
 
         page = self._fetch(safe_url, head_only=False)
-        if page is not None:
-            image, source = _from_structured(page.text, page.url)
+        page_soup = BeautifulSoup(page.text, "lxml") if page is not None else None
+        if page_soup is not None:
+            image, source = _from_structured(page_soup, page.url)
             if image:
                 return self._value(image, 2, source or "structured", url, category)
 
-        feed_source = head.text if head is not None else (page.text if page is not None else None)
-        if feed_source:
-            image = self._from_feed(feed_source, safe_url)
+        feed_soup = page_soup if page_soup is not None else head_soup
+        if feed_soup is not None:
+            image = self._from_feed(feed_soup, safe_url)
             if image:
                 return self._value(image, 3, "rss", url, category)
 
@@ -462,8 +454,7 @@ class ThumbnailResolver:
             return None
         return None if response.status_code >= 400 else response
 
-    def _from_feed(self, html: str, article_url: str) -> str | None:
-        soup = BeautifulSoup(html, "lxml")
+    def _from_feed(self, soup: BeautifulSoup, article_url: str) -> str | None:
         feeds: list[str] = []
         for link in soup.find_all("link"):
             rel = " ".join(link.get("rel") or []).lower()
@@ -562,9 +553,11 @@ class ThumbnailResolver:
         self._overrides_mtime = mtime
         logger.info("Loaded %d thumbnail override(s)", len(self._overrides))
 
-    def _override_for(self, story_id: str, url: str) -> tuple[str | None, str | None]:
+    def _override_for(
+        self, story_id: str, url: str, cache_key: str
+    ) -> tuple[str | None, str | None]:
         self._load_overrides()
-        wanted = [story_id, url, _normalize_key(url)]
+        wanted = [story_id, url, cache_key]
         for source in (self._inline_overrides, self._overrides):
             for key in wanted:
                 if not key or not (raw := source.get(str(key))):
@@ -633,13 +626,13 @@ class ThumbnailResolver:
             return None
         with self._lock:
             entry = self._cache.get(key)
-        if entry is None:
-            return None
-        if entry["expires"] <= time.monotonic():
-            with self._lock:
-                self._cache.pop(key, None)
-            return None
-        return {k: v for k, v in entry.items() if not k.startswith("_")}
+            if entry is None:
+                return None
+            if entry["expires"] <= time.monotonic():
+                del self._cache[key]
+                return None
+            self._cache.move_to_end(key)
+            return {k: v for k, v in entry.items() if not k.startswith("_")}
 
     def _drop(self, key: str) -> None:
         with self._lock:
@@ -655,14 +648,12 @@ class ThumbnailResolver:
             if positive
             else getattr(self._settings, "thumbnail_negative_ttl_seconds", 21_600.0)
         )
-        now = time.monotonic()
         with self._lock:
-            if len(self._cache) >= _CACHE_LIMIT:
-                expired = [k for k, v in self._cache.items() if v["expires"] <= now]
-                for k in expired[: _CACHE_LIMIT // 2]:
-                    self._cache.pop(k, None)
-                if len(self._cache) >= _CACHE_LIMIT:
-                    oldest = sorted(self._cache, key=lambda k: self._cache[k]["expires"])
-                    for k in oldest[: _CACHE_LIMIT // 4]:
-                        self._cache.pop(k, None)
-            self._cache[key] = {"expires": now + max(ttl, 1.0), **value, "_pin": pin}
+            self._cache[key] = {
+                "expires": time.monotonic() + max(ttl, 1.0),
+                **value,
+                "_pin": pin,
+            }
+            self._cache.move_to_end(key)
+            while len(self._cache) > _CACHE_LIMIT:
+                self._cache.popitem(last=False)

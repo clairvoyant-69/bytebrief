@@ -143,13 +143,15 @@ def test_per_story_override_wins_over_tiers(tmp_path):
         {"id": "999", "url": "https://example.com/b", "category": "AI & ML"},
     ])
     direct = resolver.resolve("https://example.com/a")
+    resolver._pool.shutdown(wait=True)  # let the queued story finish
     resolver.close()
 
     assert payload["thumbnails"]["123"]["tier"] == 0
     assert payload["thumbnails"]["123"]["source"] == "override"
     assert direct["url"] == "https://cdn.example.com/pinned.jpg"
     assert "999" in payload["pending"]  # untouched stories resolve normally
-    assert fetcher.calls == []
+    # The pinned story was never fetched; only the queued one was.
+    assert {url for url, _ in fetcher.calls} == {"https://example.com/b"}
 
 
 def test_override_can_key_on_url_and_rejects_private_images(tmp_path):
@@ -203,13 +205,13 @@ def thumb_client():
     worker = mock.Mock()
     worker.fetcher = StubFetcher(head="<html><head></head>", page="<html></html>")
     resolver = ThumbnailResolver(worker.fetcher, settings)
-    app_module._state.clear()
-    app_module._state["worker"] = worker
-    app_module._state["extractor"] = mock.Mock()
-    app_module._state["thumbnails"] = resolver
-    test_app = app_module._build_app(settings, start_worker=False)
+    test_app = app_module.create_app(settings, start_worker=False)
+    test_app.state.worker = worker
+    test_app.state.extractor = mock.Mock()
+    test_app.state.thumbnails = resolver
     with TestClient(test_app) as tc:
         yield tc, resolver
+    resolver.close()
 
 
 def test_batch_endpoint_contract(thumb_client):

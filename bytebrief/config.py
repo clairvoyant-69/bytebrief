@@ -1,8 +1,4 @@
-"""ByteBrief configuration.
-
-All values come from environment variables with sensible defaults.
-The in-memory cache is process-local; a single worker process is recommended.
-"""
+"""Settings, read from the environment (plus a project ``.env`` if present)."""
 from __future__ import annotations
 
 import os
@@ -152,9 +148,8 @@ class Settings:
             )
         )
 
-    @property
-    def started_representation(self) -> dict:
-        """Non-sensitive config summary for health/metrics endpoints."""
+    def public_summary(self) -> dict:
+        """Non-sensitive settings for /api/metrics."""
         return {
             "refresh_interval_seconds": self.refresh_interval_seconds,
             "story_limit": self.story_limit,

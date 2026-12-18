@@ -1,20 +1,15 @@
-"""Article body extraction feeding the AI summary pipeline.
+"""Fetch an article, pull out the readable text, hand it to the summarizer.
 
-Fetches a public article, strips scripts/styles/nav, and returns clean body
-text plus metadata. Generation itself lives in ``bytebrief/summarizer.py``,
-which runs the 4-tier failsafe cascade (AI -> AI failover -> extractive ->
-publisher preview).
-
-Safety: strict URL validation (SSRF/DNS checks) on the initial URL and every
-redirect hop, hard timeouts, and a hard cap on bytes downloaded/parsed.
-Results are cached (AI briefs longest, fallbacks briefly so they can upgrade),
-and concurrent requests for the same URL collapse into a single extraction.
+Briefs are cached (AI ones for much longer than fallbacks, so a fallback
+can still upgrade later), and simultaneous requests for the same URL share
+one extraction instead of stampeding the publisher.
 """
 from __future__ import annotations
 
 import logging
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 from urllib.parse import urlparse
 
@@ -26,10 +21,11 @@ from .url_security import UnsafeURLError, validate_url_for_ssrf
 
 logger = logging.getLogger("bytebrief.extract")
 
-_STRIP_SELECTORS = [
-    "script", "style", "nav", "header", "footer", "aside", "form", "noscript",
-    "iframe", "svg", "canvas", "button", "template",
-]
+_STRIP_SELECTOR = (
+    "script, style, nav, header, footer, aside, form, noscript, "
+    "iframe, svg, canvas, button, template"
+)
+_CACHE_LIMIT = 256
 
 _PARAGRAPH_MIN_LENGTH = 60
 _MAX_PARAGRAPHS = 8
@@ -38,11 +34,13 @@ _MIN_BODY_CHARS = 250  # below this the page counts as a partial (snippet) sourc
 
 
 class Extractor:
-    def __init__(self, fetcher: SafeFetcher, settings: Any, engine: SummaryEngine | None = None) -> None:
+    def __init__(
+        self, fetcher: SafeFetcher, settings: Any, engine: SummaryEngine | None = None
+    ) -> None:
         self._fetcher = fetcher
         self._settings = settings
         self._engine = engine or SummaryEngine(settings)
-        self._cache: dict[str, dict[str, Any]] = {}
+        self._cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._cache_lock = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._locks_guard = threading.Lock()
@@ -75,8 +73,12 @@ class Extractor:
         with self._locks_guard:
             lock = self._locks.get(url)
             if lock is None:
-                if len(self._locks) >= 256:
-                    self._locks.clear()
+                if len(self._locks) >= _CACHE_LIMIT:
+                    # Forget idle locks only; dropping a held one would let a
+                    # second extraction of the same URL start in parallel.
+                    self._locks = {
+                        key: held for key, held in self._locks.items() if held.locked()
+                    }
                 lock = threading.Lock()
                 self._locks[url] = lock
             return lock
@@ -132,16 +134,24 @@ class Extractor:
 
     def _parse(self, html: str) -> dict[str, Any]:
         soup = BeautifulSoup(html, "lxml")
-        for node in soup.select(",".join(_STRIP_SELECTORS)):
+        for node in soup.select(_STRIP_SELECTOR):
             node.decompose()
 
         meta = soup.find("meta", attrs={"name": "description"}) or soup.find(
             "meta", attrs={"property": "og:description"}
         )
-        description = meta["content"].strip()[:_META_SAMPLE_LIMIT] if meta and meta.get("content") else ""
+        description = (
+            meta["content"].strip()[:_META_SAMPLE_LIMIT]
+            if meta and meta.get("content")
+            else ""
+        )
 
         og_title = soup.find("meta", attrs={"property": "og:title"})
-        title = clean_text(og_title["content"])[:300] if og_title and og_title.get("content") else ""
+        title = (
+            clean_text(og_title["content"])[:300]
+            if og_title and og_title.get("content")
+            else ""
+        )
 
         paragraphs: list[str] = []
         for p in soup.find_all("p"):
@@ -169,7 +179,9 @@ class Extractor:
         }
 
     def _preview(self, url: str, title: str, message: str) -> dict[str, Any]:
-        brief = self._engine.generate(url=url, title=title, body="", description="", is_partial=True)
+        brief = self._engine.generate(
+            url=url, title=title, body="", description="", is_partial=True
+        )
         payload = self._format_brief(brief, message)
         self._cache_put(url, payload, self._ttl_for(brief["mode"]))
         return payload
@@ -182,21 +194,17 @@ class Extractor:
     def _cache_get(self, url: str) -> dict[str, Any] | None:
         with self._cache_lock:
             entry = self._cache.get(url)
-        if not entry:
-            return None
-        if time.monotonic() - entry["_mono"] > entry["_ttl"]:
-            with self._cache_lock:
-                self._cache.pop(url, None)
-            return None
-        return {k: v for k, v in entry.items() if not k.startswith("_")}
+            if entry is None:
+                return None
+            if time.monotonic() - entry["_mono"] > entry["_ttl"]:
+                del self._cache[url]
+                return None
+            self._cache.move_to_end(url)
+            return {k: v for k, v in entry.items() if not k.startswith("_")}
 
     def _cache_put(self, url: str, payload: dict[str, Any], ttl: float) -> None:
         with self._cache_lock:
-            if len(self._cache) >= 256:
-                keys = sorted(self._cache, key=lambda k: self._cache[k]["_mono"])[:128]
-                for k in keys:
-                    self._cache.pop(k, None)
-            stored = dict(payload)
-            stored["_mono"] = time.monotonic()
-            stored["_ttl"] = ttl
-            self._cache[url] = stored
+            self._cache[url] = {**payload, "_mono": time.monotonic(), "_ttl": ttl}
+            self._cache.move_to_end(url)
+            while len(self._cache) > _CACHE_LIMIT:
+                self._cache.popitem(last=False)

@@ -1,18 +1,13 @@
-"""Per-story velocity sampling for lifecycle timelines.
+"""Velocity samples per story, for the reader drawer's lifecycle curve.
 
-The ingestion worker records one sample per successful refresh cycle
-(timestamp + velocity_score + score + descendants). The reader drawer
-draws these samples as a velocity-curve sparkline so a story's rise,
-plateau and decay become visible over time.
-
-The store is process-local and bounded: at most ``max_stories`` stories,
-at most ``max_samples`` samples each. Like the news cache, it resets when
-the process restarts; it is not a durable store.
+One sample per refresh cycle, bounded in both stories and samples per
+story. In memory only, like the news cache.
 """
 from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 
@@ -23,7 +18,8 @@ class LifecycleStore:
         self._lock = threading.Lock()
         self._max_stories = max(1, int(max_stories))
         self._max_samples = max(2, int(max_samples))
-        self._samples: dict[str, list[dict[str, Any]]] = {}
+        # Ordered by last recorded cycle, so eviction is just popitem(last=False).
+        self._samples: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
         self._cycles = 0
 
     @property
@@ -50,11 +46,12 @@ class LifecycleStore:
                 }
                 history = self._samples.get(story_id)
                 if history is None:
-                    # Insert first sample before eviction because eviction inspects [-1]["t"].
                     self._samples[story_id] = [sample]
                     touched += 1
-                    self._evict_oldest_locked()
+                    while len(self._samples) > self._max_stories:
+                        self._samples.popitem(last=False)
                     continue
+                self._samples.move_to_end(story_id)
                 while history and history[-1]["t"] == timestamp and not history[-1].get("_keep"):
                     history.pop()
                 history.append(sample)
@@ -77,8 +74,3 @@ class LifecycleStore:
         with self._lock:
             return len(self._samples)
 
-    def _evict_oldest_locked(self) -> None:
-        if len(self._samples) <= self._max_stories or not self._samples:
-            return
-        oldest = min(self._samples, key=lambda sid: self._samples[sid][-1]["t"])
-        self._samples.pop(oldest, None)

@@ -1,22 +1,19 @@
-"""ByteBrief — FastAPI application entrypoint.
+"""ByteBrief entrypoint.
 
-Run with:  python app.py        (uses HOST/PORT env vars, defaults 127.0.0.1:8000)
-or:        python -m uvicorn app:app --host 127.0.0.1 --port 8000
+Run with ``python app.py`` or ``uvicorn app:app``. One worker only: the
+news cache lives in process memory.
 """
+
 from __future__ import annotations
 
 import logging
 import re
-import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -29,17 +26,11 @@ from bytebrief.summarizer import SummaryEngine
 from bytebrief.thumbnails import ThumbnailResolver
 from bytebrief.worker import IngestionWorker
 
-logger = logging.getLogger("bytebrief.app")
-
-STATIC_DIR = PROJECT_ROOT / "static"
+STATIC_DIR = Path(__file__).resolve().parent / "static"
 _STORY_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,32}")
-
-_state: dict = {}
 
 
 class ThumbnailItem(BaseModel):
-    """One story asking for a thumbnail (ids are opaque, URLs are public)."""
-
     id: str = Field(..., max_length=64)
     url: str = Field("", max_length=2048)
     category: str = Field("", max_length=64)
@@ -49,53 +40,69 @@ class ThumbnailBatchRequest(BaseModel):
     items: list[ThumbnailItem] = Field(default_factory=list, max_length=24)
 
 
-def _build_app(settings: Settings | None = None, *, start_worker: bool = True) -> FastAPI:
+def create_app(settings: Settings | None = None, *, start_worker: bool = True) -> FastAPI:
     settings = settings or get_settings()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        worker = _state.get("worker")
-        if worker is None and start_worker:
+        state = app.state
+        worker = getattr(state, "worker", None)
+        owns_worker = worker is None and start_worker
+        if owns_worker:
             worker = IngestionWorker(settings)
             worker.start()
-            _state["worker"] = worker
-        extractor = _state.get("extractor")
-        if extractor is None:
-            engine = _state.get("summary_engine") or SummaryEngine(settings)
-            _state["summary_engine"] = engine
-            extractor = Extractor(worker.fetcher, settings, engine)
-            _state["extractor"] = extractor
-        thumbnails = _state.get("thumbnails")
-        if thumbnails is None and getattr(settings, "thumbnails_enabled", True):
-            fetcher = worker.fetcher if worker is not None else SafeFetcher(settings)
+            state.worker = worker
+
+        fetcher = worker.fetcher if worker is not None else SafeFetcher(settings)
+        if getattr(state, "extractor", None) is None:
+            state.extractor = Extractor(fetcher, settings, SummaryEngine(settings))
+
+        thumbnails = getattr(state, "thumbnails", None)
+        owns_thumbnails = thumbnails is None and settings.thumbnails_enabled
+        if owns_thumbnails:
             thumbnails = ThumbnailResolver(fetcher, settings)
-            _state["thumbnails"] = thumbnails
+            state.thumbnails = thumbnails
+
         yield
-        if thumbnails is not None:
+
+        if owns_thumbnails:
             thumbnails.close()
-        _state["thumbnails"] = None
-        if worker is not None:
+            state.thumbnails = None
+        if owns_worker:
             worker.stop()
-        _state["worker"] = None
+            state.worker = None
 
     app = FastAPI(title="ByteBrief", version="1.0.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.worker = None
+    app.state.extractor = None
+    app.state.thumbnails = None
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    @app.middleware("http")
+    async def revalidate_static(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            # No hashed filenames, so let browsers revalidate (ETag -> 304)
+            # instead of serving a stale bundle after a deploy.
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
 
     @app.get("/")
     async def index():
-        # Revalidate on every load so static UI hotfixes show immediately.
-        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+        return FileResponse(
+            STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"}
+        )
 
     @app.get("/api/news")
     async def api_news(
+        request: Request,
         mode: str = Query("auto", pattern="^(auto|json|rss|html)$"),
-        refresh: bool = Query(False, description="Request an explicit refresh "
-                                 "(rate limited and concurrency-protected)."),
+        refresh: bool = Query(False),
         force_refresh: bool = Query(False),
     ):
-        """Return cached stories and metrics without scraping upstream on reads."""
-        worker = _state.get("worker")
-        if worker is None:
-            raise HTTPException(status_code=503, detail="Ingestion worker is not running.")
+        """Cached stories and metrics; reads never scrape upstream."""
+        worker = _require_worker(request)
         cache = worker.cache
         if refresh or force_refresh:
             if not worker.trigger_refresh(manual=True, mode=mode):
@@ -105,10 +112,8 @@ def _build_app(settings: Settings | None = None, *, start_worker: bool = True) -
         return _news_payload(cache.read(), cache, refreshing=cache.refresh_in_progress)
 
     @app.get("/api/metrics")
-    async def api_metrics():
-        worker = _state.get("worker")
-        if worker is None:
-            raise HTTPException(status_code=503, detail="Ingestion worker is not running.")
+    async def api_metrics(request: Request):
+        worker = _require_worker(request)
         snapshot = worker.cache.read()
         return {
             "status": "ok",
@@ -122,23 +127,24 @@ def _build_app(settings: Settings | None = None, *, start_worker: bool = True) -
             "last_attempt": worker.cache.last_attempt,
             "last_updated": snapshot["last_updated"],
             "last_error": worker.cache.last_error,
-            "worker_alive": bool(worker._thread and worker._thread.is_alive()),
-            "settings": settings.started_representation,
+            "worker_alive": bool(getattr(worker, "is_alive", False)),
+            "settings": settings.public_summary(),
             "generated_at": int(time.time()),
         }
 
     @app.get("/api/scrape-summary")
     async def api_scrape_summary(
+        request: Request,
         url: str = Query("", max_length=2048),
         title: str = Query("", max_length=300),
     ):
-        extractor = _state.get("extractor")
+        extractor = request.app.state.extractor
         if extractor is None:
             raise HTTPException(status_code=503, detail="Extractor not ready.")
         clean_url = url.strip()
         if not clean_url:
             raise HTTPException(status_code=400, detail="url query parameter is required.")
-        # Extraction and AI summarization involve blocking I/O.
+        # Fetching and summarising block, so keep them off the event loop.
         brief = await run_in_threadpool(extractor.extract, clean_url, title.strip())
         ok = bool(brief.get("ok"))
         return {
@@ -156,13 +162,11 @@ def _build_app(settings: Settings | None = None, *, start_worker: bool = True) -
         }
 
     @app.get("/api/story/{story_id}/lifecycle")
-    async def api_story_lifecycle(story_id: str):
-        """Return velocity-sample history (oldest first) for one story."""
+    async def api_story_lifecycle(request: Request, story_id: str):
+        """Velocity samples for one story, oldest first."""
         if not _STORY_ID_RE.fullmatch(story_id or ""):
             raise HTTPException(status_code=404, detail="Unknown story id.")
-        worker = _state.get("worker")
-        if worker is None:
-            raise HTTPException(status_code=503, detail="Ingestion worker is not running.")
+        worker = _require_worker(request)
         store = getattr(worker, "lifecycle", None)
         samples = store.history(story_id) if store else []
         return {
@@ -175,17 +179,19 @@ def _build_app(settings: Settings | None = None, *, start_worker: bool = True) -
         }
 
     @app.post("/api/thumbnails/batch")
-    async def api_thumbnails_batch(payload: ThumbnailBatchRequest):
-        """Return cached thumbnails immediately and queue missing ones in the background."""
-        resolver = _state.get("thumbnails")
+    async def api_thumbnails_batch(request: Request, payload: ThumbnailBatchRequest):
+        """Cached thumbnails now; missing ones resolve in the background."""
+        resolver = request.app.state.thumbnails
         if resolver is None:
-            raise HTTPException(status_code=503, detail="Thumbnail resolution is not enabled.")
+            raise HTTPException(
+                status_code=503, detail="Thumbnail resolution is not enabled."
+            )
         return resolver.batch([item.model_dump() for item in payload.items])
 
     @app.get("/health")
-    async def health():
-        worker = _state.get("worker")
-        worker_alive = bool(worker and worker._thread and worker._thread.is_alive())
+    async def health(request: Request):
+        worker = request.app.state.worker
+        worker_alive = bool(worker and getattr(worker, "is_alive", False))
         snapshot = worker.cache.read() if worker else None
         return {
             "status": "ok" if worker_alive or worker is None else "degraded",
@@ -196,12 +202,18 @@ def _build_app(settings: Settings | None = None, *, start_worker: bool = True) -
             "processed_ok": True,
         }
 
-    app.mount("/static", StaticFiles(directory=str(STATIC_DIR), html=False), name="static")
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     return app
 
 
+def _require_worker(request: Request) -> IngestionWorker:
+    worker = request.app.state.worker
+    if worker is None:
+        raise HTTPException(status_code=503, detail="Ingestion worker is not running.")
+    return worker
+
+
 def _news_payload(snapshot: dict, cache, *, refreshing: bool) -> dict:
-    has_data = bool(snapshot["stories"])
     base = {
         "source_method": snapshot["source_method"],
         "last_updated": snapshot["last_updated"],
@@ -210,13 +222,8 @@ def _news_payload(snapshot: dict, cache, *, refreshing: bool) -> dict:
         "notes": snapshot.get("notes") or "",
         "stories": snapshot["stories"],
     }
-    if has_data:
-        return {
-            "status": "ok",
-            "cached": True,
-            "metrics": snapshot["metrics"],
-            **base,
-        }
+    if snapshot["stories"]:
+        return {"status": "ok", "cached": True, "metrics": snapshot["metrics"], **base}
     return {
         "status": "error",
         "message": "Unable to retrieve news at this time.",
@@ -228,7 +235,7 @@ def _news_payload(snapshot: dict, cache, *, refreshing: bool) -> dict:
     }
 
 
-app = _build_app()
+app = create_app()
 
 
 def main() -> None:
@@ -243,7 +250,7 @@ def main() -> None:
         "app:app",
         host=settings.host,
         port=settings.port,
-        workers=1,  # in-memory cache: single worker only
+        workers=1,
         log_level=settings.log_level,
     )
 

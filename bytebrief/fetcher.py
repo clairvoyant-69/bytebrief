@@ -1,17 +1,14 @@
-"""Bounded HTTP fetching helpers shared by all ingestion tiers.
-
-- Hard connect/read timeouts on every request.
-- Manual redirect following with SSRF revalidation of every hop.
-- Bounded response-body reads (Content-Length and streamed cap).
-- Generic error surfaces; full diagnostics stay server-side in logs.
-"""
+"""HTTP fetching with the guardrails every tier needs: SSRF validation on
+the URL and each redirect hop, hard timeouts, and a cap on body size."""
 from __future__ import annotations
 
 import logging
-import threading
+import re
+from dataclasses import dataclass
 from urllib.parse import urljoin
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from .config import Settings
 from .url_security import (
@@ -24,7 +21,8 @@ from .url_security import (
 logger = logging.getLogger("bytebrief.fetcher")
 
 _USER_AGENT = "ByteBrief/1.0 (+news aggregator; personal project)"
-_MAX_BODY_BYTES = 2_000_000  # metadata endpoints / feeds; extractor uses less
+_MAX_BODY_BYTES = 2_000_000  # feeds and metadata; extraction asks for less
+_HEAD_END_RE = re.compile(rb"</head\s*>", re.IGNORECASE)
 
 
 class FetchError(Exception):
@@ -35,28 +33,33 @@ class BlockedURLError(FetchError):
     """URL rejected by SSRF validation."""
 
 
+@dataclass(slots=True)
 class FetchResponse:
-    __slots__ = ("status_code", "text", "url", "headers", "raw_content")
-
-    def __init__(self, status_code: int, text: str, url: str, headers: dict) -> None:
-        self.status_code = status_code
-        self.text = text
-        self.url = url
-        self.headers = headers
-        self.raw_content = text.encode("utf-8", errors="replace")
+    status_code: int
+    text: str
+    url: str
+    headers: dict
 
 
 class SafeFetcher:
-    """requests.Session wrapper adding SSRF validation and body caps.
+    """One shared session (connection pooling) behind SSRF checks and caps.
 
-    A single session is reused (connection pooling); it is used from multiple
-    worker threads, which requests.Session supports for simple request flows.
+    Ingestion, extraction and thumbnails all fetch through the same instance
+    from their own threads, so the pool is sized for all of them together.
     """
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": _USER_AGENT, "Accept-Language": "en"})
+        pool_size = (
+            getattr(settings, "max_workers", 8)
+            + getattr(settings, "thumbnail_concurrency", 4)
+            + 4
+        )
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=pool_size)
+        self._session.mount("https://", adapter)
+        self._session.mount("http://", adapter)
 
     def get(
         self,
@@ -143,7 +146,9 @@ class SafeFetcher:
         *,
         head_only: bool = False,
     ) -> FetchResponse:
-        stop_at = b"</head>" if head_only else None
+        # Longest possible match is "</head >"; keep that much tail overlap
+        # so a tag split across chunks is still spotted.
+        overlap = len(b"</head >") - 1
         try:
             content_length = response.headers.get("Content-Length")
             if (
@@ -156,17 +161,17 @@ class SafeFetcher:
             chunks: list[bytes] = []
             received = 0
             tail = b""
-            for chunk in response.iter_content(chunk_size=16384):
+            for chunk in response.iter_content(chunk_size=65536):
                 if not chunk:
                     continue
                 chunks.append(chunk)
                 received += len(chunk)
-                if stop_at is not None:
-                    if stop_at in (tail + chunk).lower():
+                if head_only:
+                    if _HEAD_END_RE.search(tail + chunk):
                         break
-                    tail = chunk[-len(stop_at):]
+                    tail = chunk[-overlap:]
                 if received > max_bytes:
-                    if stop_at is not None:
+                    if head_only:
                         break  # head never closed: keep what we streamed
                     raise FetchError("Response too large.")
             body = b"".join(chunks)
@@ -178,14 +183,3 @@ class SafeFetcher:
             raise FetchError(f"Upstream returned HTTP {response.status_code}.")
         return FetchResponse(response.status_code, text, final_url, dict(response.headers))
 
-
-_fetcher: SafeFetcher | None = None
-_fetcher_lock = threading.Lock()
-
-
-def get_fetcher(settings: Settings) -> SafeFetcher:
-    global _fetcher
-    with _fetcher_lock:
-        if _fetcher is None:
-            _fetcher = SafeFetcher(settings)
-        return _fetcher

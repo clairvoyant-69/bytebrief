@@ -1,24 +1,19 @@
-"""Thread-safe, process-local in-memory snapshot cache.
+"""In-memory snapshot of the latest stories, shared between threads.
 
-All mutations publish a complete, atomic snapshot under a short-held lock.
-Readers grab a reference to the immutable snapshot without iterating under
-the lock, keeping cache reads fast. Network I/O never happens while the lock
-is held.
-
-- Monotonic time tracks cache age and scheduling.
-- Unix timestamps track when refreshes happened and when stories were collected.
-- The cache resets when the process restarts; it is not a durable store.
+Refreshes publish a whole new snapshot under the lock; readers just take a
+reference to it. Nothing here survives a restart.
 """
 from __future__ import annotations
 
 import threading
 import time
+from collections import deque
 from typing import Any
 
 
 class NewsCache:
     def __init__(self, *, manual_cooldown: float = 10.0, manual_per_minute: int = 4) -> None:
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._snapshot: dict[str, Any] = self._empty_snapshot()
         self._refreshing = False
         self._refresh_requested = False
@@ -29,7 +24,7 @@ class NewsCache:
 
         self._manual_cooldown = manual_cooldown
         self._manual_per_minute = manual_per_minute
-        self._manual_refresh_times: list[float] = []
+        self._manual_refresh_times: deque[float] = deque()
 
     @staticmethod
     def _empty_snapshot() -> dict[str, Any]:
@@ -62,9 +57,11 @@ class NewsCache:
                     and now_mono - self._manual_refresh_times[-1] < self._manual_cooldown
                 ):
                     return False
-                self._manual_refresh_times = [
-                    t for t in self._manual_refresh_times if now_mono - t < 60.0
-                ]
+                while (
+                    self._manual_refresh_times
+                    and now_mono - self._manual_refresh_times[0] >= 60.0
+                ):
+                    self._manual_refresh_times.popleft()
                 if len(self._manual_refresh_times) >= self._manual_per_minute:
                     return False
                 self._manual_refresh_times.append(now_mono)
@@ -107,10 +104,6 @@ class NewsCache:
         with self._lock:
             self._refreshing = False
             self._last_error = (error_message or "Refresh failed.")[:500]
-
-    def cancel_refresh(self) -> None:
-        with self._lock:
-            self._refreshing = False
 
     @property
     def refresh_in_progress(self) -> bool:

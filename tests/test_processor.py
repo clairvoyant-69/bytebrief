@@ -1,5 +1,4 @@
 """Processor unit tests: normalization, dedup, categories, velocity, metrics."""
-import time
 
 import pytest
 

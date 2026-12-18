@@ -1,13 +1,11 @@
-"""Three-tier ingestion pipeline.
+"""Where stories come from, in order of preference:
 
-Tier 1: Official Hacker News Firebase JSON API (real scores and comments).
-Tier 2: RSS/Atom feeds via feedparser (real timestamps/authors; no fake scores).
-Tier 3: BeautifulSoup HTML scraping as a last-resort fallback (real headlines
-and canonical links only; no fabricated engagement metrics).
+1. The Hacker News Firebase API (real scores and comment counts)
+2. RSS/Atom feeds (no scores, so those fields stay None)
+3. Scraping the HN front page (headlines and links only)
 
-The automatic mode attempts Tier 1 -> Tier 2 -> Tier 3 and returns the first
-source that produces a usable batch, reporting which source actually served.
-Manual modes do not fabricate data and report the source actually used.
+Auto mode falls through the tiers until one produces stories; a manual
+mode runs just that tier. Missing metrics are never made up.
 """
 from __future__ import annotations
 
@@ -15,13 +13,15 @@ import calendar
 import concurrent.futures
 import json
 import logging
+from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from urllib.parse import urljoin
 
 import feedparser
 from bs4 import BeautifulSoup
 
-from .fetcher import BlockedURLError, FetchError, SafeFetcher
+from .fetcher import FetchError, SafeFetcher
 from .url_security import UnsafeURLError, validate_url_for_ssrf
 
 logger = logging.getLogger("bytebrief.ingest")
@@ -44,11 +44,11 @@ class IngestError(Exception):
     """Raised when a tier cannot produce stories (safe message)."""
 
 
+@dataclass
 class IngestResult:
-    def __init__(self, raw_stories: list[dict], used_method: str, notes: str) -> None:
-        self.raw_stories = raw_stories
-        self.used_method = used_method
-        self.notes = notes
+    raw_stories: list[dict]
+    used_method: str
+    notes: str
 
 
 def _tier1_json(
@@ -99,10 +99,50 @@ def _entry_is_http(link: str) -> bool:
     return isinstance(link, str) and link.lower().startswith(("http://", "https://"))
 
 
+def _fetch_feed(fetcher: SafeFetcher, feed_url: str) -> list[dict[str, Any]]:
+    try:
+        response = fetcher.get(feed_url)
+    except FetchError as exc:
+        logger.info("Feed %s unavailable: %s", feed_url, exc)
+        return []
+    if response.status_code >= 400:
+        logger.info("Feed %s returned HTTP %d", feed_url, response.status_code)
+        return []
+
+    stories = []
+    for entry in feedparser.parse(response.text).entries:
+        if not getattr(entry, "title", None):
+            continue
+        link = getattr(entry, "link", "") or ""
+        published = getattr(entry, "published_parsed", None) or getattr(
+            entry, "updated_parsed", None
+        )
+        story_time = None
+        if published is not None:
+            try:
+                story_time = int(calendar.timegm(published))
+            except (TypeError, ValueError):
+                pass
+        stories.append(
+            {
+                "id": getattr(entry, "id", None) or getattr(entry, "guid", None) or link,
+                "title": entry.title,
+                "url": link if _entry_is_http(link) else "",
+                "by": getattr(entry, "author", None),
+                "score": None,
+                "descendants": None,
+                "time": story_time,
+                "comments_count": None,
+            }
+        )
+    return stories
+
+
 def _tier2_rss(
     fetcher: SafeFetcher,
     feed_urls: list[str],
     custom_feed: str | None = None,
+    max_workers: int = 4,
 ) -> list[dict[str, Any]]:
     candidates: list[str] = []
     if custom_feed:
@@ -112,48 +152,17 @@ def _tier2_rss(
             raise IngestError("Custom feed URL failed validation.") from None
     candidates.extend(feed_urls)
 
-    stories: list[dict[str, Any]] = []
-    for feed_url in candidates:
-        try:
-            response = fetcher.get(feed_url)
-        except (FetchError, BlockedURLError) as exc:
-            logger.info("Feed %s unavailable: %s", feed_url, exc)
-            continue
-        if response.status_code >= 400:
-            logger.info("Feed %s returned HTTP %d", feed_url, response.status_code)
-            continue
-        parsed = feedparser.parse(response.text)
-        for entry in parsed.entries:
-            if not getattr(entry, "title", None):
-                continue
-            link = getattr(entry, "link", "") or ""
-            published = getattr(entry, "published_parsed", None) or getattr(
-                entry, "updated_parsed", None
-            )
-            story_time = None
-            if published is not None:
-                try:
-                    story_time = int(calendar.timegm(published))
-                except (TypeError, ValueError):
-                    story_time = None
-            entry_id = getattr(entry, "id", None) or getattr(entry, "guid", None) or link
-            stories.append(
-                {
-                    "id": entry_id,
-                    "title": entry.title,
-                    "url": link if _entry_is_http(link) else "",
-                    "by": getattr(entry, "author", None),
-                    "score": None,
-                    "descendants": None,
-                    "time": story_time,
-                    "comments_count": None,
-                }
-            )
+    # Feeds are independent; fetch them together but keep their order.
+    with concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(max_workers, len(candidates)) or 1,
+        thread_name_prefix="rssfeed",
+    ) as pool:
+        per_feed = pool.map(partial(_fetch_feed, fetcher), candidates)
+    stories = [story for feed_stories in per_feed for story in feed_stories]
 
     if not stories:
         raise IngestError("No usable RSS entries.")
     return stories
-
 
 _HTML_SELECTOR_CANDIDATES = [
     "span.titleline > a",
@@ -228,30 +237,35 @@ def collect_raw_stories(
     mode: str = "auto",
     custom_feed: str | None = None,
 ) -> IngestResult:
-    """Run the ingestion pipeline for ``mode`` (``auto``, ``json``, ``rss``, or ``html``)."""
+    """Run one tier (manual mode) or fall through them in order (auto)."""
     mode = (mode or "auto").lower()
     if mode not in MODES:
         raise IngestError("Unsupported ingestion mode.")
 
-    tiers = (
-        ("json", _JSON_LABEL, "Tier 1 (JSON API)", lambda: _tier1_json(fetcher, settings.story_limit, settings)),
-        ("rss", _RSS_LABEL, "Tier 2 (RSS)", lambda: _tier2_rss(fetcher, settings.rss_feeds, custom_feed)),
-        ("html", _HTML_LABEL, "Tier 3 (HTML)", lambda: _tier3_html(fetcher, "https://news.ycombinator.com/")),
-    )
+    tiers = [
+        ("json", _JSON_LABEL, "Tier 1 (JSON API)",
+         partial(_tier1_json, fetcher, settings.story_limit, settings)),
+        ("rss", _RSS_LABEL, "Tier 2 (RSS)",
+         partial(_tier2_rss, fetcher, settings.rss_feeds, custom_feed,
+                 settings.max_workers)),
+        ("html", _HTML_LABEL, "Tier 3 (HTML)",
+         partial(_tier3_html, fetcher, "https://news.ycombinator.com/")),
+    ]
     notes: list[str] = []
-
-    for idx, (key, label, title, runner) in enumerate(tiers, start=1):
-        if mode != "auto" and mode != key:
+    for key, label, title, run_tier in tiers:
+        if mode not in ("auto", key):
             continue
         try:
-            stories = runner()
-        except (IngestError, FetchError, BlockedURLError) as exc:
+            stories = run_tier()
+        except (IngestError, FetchError) as exc:
             notes.append(f"{label}: {exc}")
-            logger.info("Tier %d failed: %s", idx, exc)
+            logger.info("%s failed: %s", title, exc)
             stories = None
         if stories:
             return IngestResult(stories, label, "; ".join(notes))
         if mode == key:
-            raise IngestError(f"{title} unavailable and fallback is disabled for manual mode.")
+            raise IngestError(
+                f"{title} unavailable and fallback is disabled for manual mode."
+            )
 
     raise IngestError("All ingestion tiers failed.")

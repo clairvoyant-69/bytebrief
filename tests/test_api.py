@@ -37,16 +37,15 @@ RAW = [
 def client():
     """FastAPI TestClient with a worker whose network layer is mocked."""
     settings = FakeSettings()
-    with mock.patch("bytebrief.ingestion.collect_raw_stories") as collect:
+    with mock.patch("bytebrief.worker.collect_raw_stories") as collect:
         collect.return_value = mock.Mock(
             raw_stories=RAW, used_method="tier1-json", notes="")
         worker = IngestionWorker(settings)
         # Patch fetcher construction so no session touches the network.
         worker.fetcher = mock.Mock()
-        app_module._state.clear()
-        app_module._state["worker"] = worker
-        app_module._state["extractor"] = mock.Mock()
-        test_app = app_module._build_app(settings, start_worker=False)
+        test_app = app_module.create_app(settings, start_worker=False)
+        test_app.state.worker = worker
+        test_app.state.extractor = mock.Mock()
         with TestClient(test_app) as tc:
             yield tc, worker, collect
 
@@ -92,10 +91,10 @@ def test_health_endpoint(client):
 def test_cache_hit_no_upstream_call(client):
     tc, worker, collect = client
     # Force one refresh by driving the worker's internal refresh method.
-    with mock.patch.object(worker, "_refresh_once") as refresher:
+    with mock.patch.object(worker, "_refresh_once"):
         # Simulate a completed refresh having happened (populate cache).
-        from bytebrief.processor import process_raw_stories
         from bytebrief.ingestion import TIER_LABELS
+        from bytebrief.processor import process_raw_stories
         processed = process_raw_stories(RAW, TIER_LABELS["tier1-json"])
         worker.cache.finish_refresh(
             stories=processed["stories"], metrics=processed["metrics"],
@@ -110,8 +109,8 @@ def test_cache_hit_no_upstream_call(client):
 
 def test_failed_refresh_preserves_stories(client):
     tc, worker, collect = client
-    from bytebrief.processor import process_raw_stories
     from bytebrief.ingestion import TIER_LABELS
+    from bytebrief.processor import process_raw_stories
     processed = process_raw_stories(RAW, TIER_LABELS["tier1-json"])
     worker.cache.finish_refresh(
         stories=processed["stories"], metrics=processed["metrics"],
@@ -146,8 +145,8 @@ def test_cache_read_latency_benchmark(client):
     network-latency promise.
     """
     tc, worker, collect = client
-    from bytebrief.processor import process_raw_stories
     from bytebrief.ingestion import TIER_LABELS
+    from bytebrief.processor import process_raw_stories
     processed = process_raw_stories(RAW * 2, TIER_LABELS["tier1-json"], None)
     worker.cache.finish_refresh(
         stories=processed["stories"], metrics=processed["metrics"],

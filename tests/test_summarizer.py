@@ -113,7 +113,9 @@ def test_parse_payload_rejects_missing_summary():
 
 def test_parse_payload_rejects_too_few_takeaways():
     with pytest.raises(ValueError):
-        parse_payload(json.dumps({"summary": LONG_SUMMARY, "keyTakeaways": ["only one point here"]}))
+        parse_payload(
+            json.dumps({"summary": LONG_SUMMARY, "keyTakeaways": ["only one point here"]})
+        )
 
 
 def test_parse_payload_rejects_non_json():

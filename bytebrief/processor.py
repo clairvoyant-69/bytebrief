@@ -1,13 +1,7 @@
-"""Pure-Python processing engine.
+"""Turn raw stories from any tier into the shape the frontend expects.
 
-Takes raw upstream stories (dicts, shape varies by source) and produces:
-  - normalized, sanitized, deduplicated stories
-  - aggregate metrics
-
-Deterministic, side-effect free, fully unit-testable. No network access.
-
-Note: velocity_score is a simple heuristic ranking signal
-(score relative to story age), not a statistically validated predictor.
+Pure functions, no I/O: normalise, dedupe, categorise, score, aggregate.
+velocity_score is just a ranking heuristic (score vs. age), nothing more.
 """
 from __future__ import annotations
 
@@ -116,26 +110,27 @@ def _coerce_int(value: Any) -> int | None:
     return int(number)
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def _coerce_str(value: Any) -> str:
     if not isinstance(value, str):
         return ""
-    return re.sub(r"[\x00-\x1f\x7f]", "", value.strip())[:300]
+    return _CONTROL_CHARS_RE.sub("", value.strip())[:300]
 
 
-def _coerce_url(value: Any) -> str:
+def _coerce_url(value: Any) -> tuple[str, str]:
+    """(url, domain), or ("", "") when the value is not a usable http(s) URL."""
     url = _coerce_str(value)
     if not url or not url.lower().startswith(("http://", "https://")):
-        return ""
-    return url if urlparse(url).netloc else ""
-
-
-def domain_of(url: str) -> str:
-    if not url:
-        return ""
+        return "", ""
     try:
-        return urlparse(url).netloc.lower().removeprefix("www.")
+        netloc = urlparse(url).netloc
     except ValueError:
-        return ""
+        return "", ""
+    if not netloc:
+        return "", ""
+    return url, netloc.lower().removeprefix("www.")
 
 
 def process_raw_stories(
@@ -165,7 +160,7 @@ def process_raw_stories(
         story_id = str(story_id)
 
         # Ask HN / text posts legitimately have no external URL.
-        news_url = _coerce_url(raw.get("url") or raw.get("link"))
+        news_url, domain = _coerce_url(raw.get("url") or raw.get("link"))
         url_key = news_url.lower()
         if story_id in seen_ids or (url_key and url_key in seen_urls):
             dropped += 1
@@ -188,7 +183,7 @@ def process_raw_stories(
                 "id": story_id,
                 "title": title,
                 "url": news_url,
-                "domain": domain_of(news_url),
+                "domain": domain,
                 "by": author or None,
                 "score": score,
                 "time": story_time,
@@ -199,7 +194,11 @@ def process_raw_stories(
             }
         )
 
-    return {"stories": normalized, "metrics": _aggregate_metrics(normalized, now), "dropped": dropped}
+    return {
+        "stories": normalized,
+        "metrics": _aggregate_metrics(normalized, now),
+        "dropped": dropped,
+    }
 
 
 def _aggregate_metrics(stories: list[dict[str, Any]], now: float) -> dict[str, Any]:

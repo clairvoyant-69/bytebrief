@@ -1,28 +1,10 @@
-"""AI summaries + key takeaways with a 4-tier failsafe cascade.
+"""Summaries and takeaways, with fallbacks so the reader is never blank:
 
-Tiers, tried strictly in order (first valid payload wins):
+1. Primary LLM (any OpenAI-compatible endpoint), 2. a second provider,
+3. a local extractive summarizer, 4. a publisher-metadata card.
 
-1. Primary LLM        OpenAI-compatible chat completions, JSON mode, 6 s.
-2. Secondary LLM      Independent provider (different vendor/model), 8 s.
-3. Extractive NLP     Deterministic sentence-salience summarizer, no API cost.
-4. Metadata preview   Title/domain/excerpt card, so the panel is never blank.
-
-Every tier normalizes to the same brief dict, so the HTTP contract and the
-frontend stay unchanged::
-
-    {"summary": str, "takeaways": [str], "tier": int, "mode": str, "label": str}
-
-``mode`` is one of ``ai`` | ``extractive`` | ``metadata``.
-
-The scraped body is wrapped in ``<article_content>`` delimiters and the system
-prompt treats it as untrusted data, which blunts prompt injection from article
-text. Providers are configured with environment variables (see config.py):
-
-    AI_BASE_URL / AI_API_KEY / AI_MODEL                    (tier 1)
-    AI_FALLBACK_BASE_URL / _API_KEY / _MODEL               (tier 2)
-
-When no provider is configured (or every AI call fails) the pipeline degrades
-to tier 3/4 and the app keeps working without any API key.
+Article text is passed to the model as untrusted data inside
+<article_content> tags. With no API key configured, tiers 3-4 just run.
 """
 from __future__ import annotations
 
@@ -30,8 +12,9 @@ import json
 import logging
 import math
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urlparse
 
 import requests
@@ -273,15 +256,15 @@ _FACT = re.compile(
 
 
 def _salience(sentences: list[str]) -> list[tuple[float, int, str]]:
+    words_per_sentence = [_content_words(sentence) for sentence in sentences]
     doc_freq: dict[str, int] = {}
-    for sentence in sentences:
-        for word in set(_content_words(sentence)):
+    for words in words_per_sentence:
+        for word in set(words):
             doc_freq[word] = doc_freq.get(word, 0) + 1
     total = max(len(sentences), 1)
     idf = {w: 1.0 + math.log((total + 1) / (count + 0.5)) for w, count in doc_freq.items()}
     scored: list[tuple[float, int, str]] = []
-    for index, sentence in enumerate(sentences):
-        words = _content_words(sentence)
+    for index, (sentence, words) in enumerate(zip(sentences, words_per_sentence)):
         if not words:
             continue
         score = sum(idf.get(w, 1.0) for w in words) / (len(words) ** 0.55)
@@ -324,9 +307,11 @@ def _covering_picks(
     return chosen
 
 
-def _jaccard(a: str, b: str) -> float:
-    wa = {w for w in _WORD.findall(a.lower()) if w not in _STOPWORDS}
-    wb = {w for w in _WORD.findall(b.lower()) if w not in _STOPWORDS}
+def _word_set(text: str) -> set[str]:
+    return {w for w in _WORD.findall(text.lower()) if w not in _STOPWORDS}
+
+
+def _jaccard(wa: set[str], wb: set[str]) -> float:
     if not wa or not wb:
         return 0.0
     return len(wa & wb) / len(wa | wb)
@@ -357,14 +342,18 @@ def extractive_brief(body: str, description: str = "") -> dict[str, Any] | None:
         summary = clean_text(" ".join(sentences[:want]))
 
     # Takeaways complement the summary: prefer facts it does not already state.
+    picked_words = [_word_set(sentence) for sentence in picked]
     takeaways: list[str] = []
+    takeaway_words: list[set[str]] = []
     for skip_picked in (True, False):
         for _, _, sentence in ranked:
-            if skip_picked and any(_jaccard(sentence, p) > 0.6 for p in picked):
+            words = _word_set(sentence)
+            if skip_picked and any(_jaccard(words, p) > 0.6 for p in picked_words):
                 continue
-            if any(_jaccard(sentence, kept) > 0.5 for kept in takeaways):
+            if any(_jaccard(words, kept) > 0.5 for kept in takeaway_words):
                 continue
             takeaways.append(_clip(sentence, MAX_TAKEAWAY_CHARS))
+            takeaway_words.append(words)
             if len(takeaways) >= EXTRACTIVE_TAKEAWAYS:
                 break
         if len(takeaways) >= 3:
@@ -429,10 +418,12 @@ class SummaryEngine:
     """Orchestrates the 4-tier failsafe cascade for one article."""
 
     def __init__(self, settings: Any = None, *, post: Callable[..., Any] | None = None) -> None:
-        self._post = post or requests.post
+        self._post = post or requests.Session().post
         self._primary = provider_from_settings(settings, fallback=False)
         self._fallback = provider_from_settings(settings, fallback=True)
-        self._max_body = int(getattr(settings, "ai_max_body_chars", MAX_BODY_CHARS) or MAX_BODY_CHARS)
+        self._max_body = int(
+            getattr(settings, "ai_max_body_chars", MAX_BODY_CHARS) or MAX_BODY_CHARS
+        )
         self._min_body = int(
             getattr(settings, "ai_min_body_chars", MIN_BODY_CHARS_FOR_AI) or 0
         )

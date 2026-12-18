@@ -1,13 +1,8 @@
-"""SSRF-safe URL validation.
+"""SSRF guard for outbound fetches.
 
-Used by article extraction and custom-feed ingestion. Blocks:
-http/https only; localhost-like hostnames; private, loopback, link-local,
-multicast, reserved, and unspecified addresses; cloud metadata endpoints and
-their hostname lookalikes. Resolves hostnames via getaddrinfo and validates
-ALL resolved IP addresses, closing the most common DNS-rebinding /
-SSRF paths (as far as practical without a kernel-level resolver).
-
-Callers must revalidate every redirect hop.
+Only public http(s) destinations pass: hostnames are resolved and every
+returned address is checked against the private/reserved ranges below.
+Callers must revalidate each redirect hop (SafeFetcher does).
 """
 from __future__ import annotations
 
@@ -35,7 +30,7 @@ _METADATA_HOST_LOOKALIKES = {
 _BLOCKED_HOSTNAMES = {"localhost"}
 _LOCAL_SUFFIXES = (".localhost", ".local", ".internal", ".home", ".lan", ".localdomain")
 
-_BLOCKED_NETWORKS = [
+_BLOCKED_NETWORKS = (
     ipaddress.ip_network("0.0.0.0/8"),
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("100.64.0.0/10"),
@@ -58,14 +53,18 @@ _BLOCKED_NETWORKS = [
     ipaddress.ip_network("fc00::/7"),      # unique local
     ipaddress.ip_network("fe80::/10"),     # link-local
     ipaddress.ip_network("ff00::/8"),      # multicast
-]
+)
+# Split by family so each check only walks the networks that can match.
+_BLOCKED_V4 = tuple(n for n in _BLOCKED_NETWORKS if n.version == 4)
+_BLOCKED_V6 = tuple(n for n in _BLOCKED_NETWORKS if n.version == 6)
 
 
 def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     # Unpack IPv4-mapped IPv6 addresses so ::ffff:169.254.169.254 is caught.
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
-    if any(ip in network for network in _BLOCKED_NETWORKS):
+    networks = _BLOCKED_V4 if ip.version == 4 else _BLOCKED_V6
+    if any(ip in network for network in networks):
         return True
     return bool(
         ip.is_private

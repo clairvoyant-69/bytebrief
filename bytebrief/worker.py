@@ -1,12 +1,6 @@
-"""Background ingestion worker.
+"""Background thread that keeps the news cache fresh.
 
-Runs a dedicated daemon thread that refreshes news independently of incoming
-frontend requests. Overlapping refreshes are prevented by the cache's
-refresh-slot claim. Network fetches happen while NOT holding the cache lock;
-only the final snapshot publish touches it.
-
-Shutdown: a threading.Event stops the loop cleanly, and the story-fetch
-thread pool is shut down (waits for in-flight items, no new work accepted).
+Fetches happen outside the cache lock; only publishing a snapshot takes it.
 """
 from __future__ import annotations
 
@@ -40,6 +34,10 @@ class IngestionWorker:
             max_samples=getattr(settings, "lifecycle_max_samples", 96),
         )
 
+    @property
+    def is_alive(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
@@ -47,7 +45,10 @@ class IngestionWorker:
             target=self._run, name="bytebrief-ingestion", daemon=True
         )
         self._thread.start()
-        logger.info("Ingestion worker started (interval=%.1fs)", self.settings.refresh_interval_seconds)
+        logger.info(
+            "Ingestion worker started (interval=%.1fs)",
+            self.settings.refresh_interval_seconds,
+        )
 
     def stop(self, timeout: float = 10.0) -> None:
         self._stop_event.set()
@@ -67,8 +68,7 @@ class IngestionWorker:
         return accepted
 
     def _run(self) -> None:
-        self.cache.request_refresh(manual=False)
-        self._wake_event.set()
+        self._wake_event.set()  # first refresh runs straight away
         while not self._stop_event.is_set():
             self._wake_event.wait(timeout=self.settings.refresh_interval_seconds)
             self._wake_event.clear()
@@ -102,7 +102,11 @@ class IngestionWorker:
                 self.lifecycle.record(processed["stories"])
             except Exception:
                 logger.exception("Lifecycle sampling failed")
-            logger.info("Refresh ok: %d stories via %s", len(processed["stories"]), result.used_method)
+            logger.info(
+                "Refresh ok: %d stories via %s",
+                len(processed["stories"]),
+                result.used_method,
+            )
         except IngestError as exc:
             self.cache.fail_refresh(str(exc))
             logger.warning("Refresh failed: %s", exc)
